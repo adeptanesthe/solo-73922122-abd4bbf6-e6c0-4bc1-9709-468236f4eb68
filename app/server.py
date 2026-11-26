@@ -20,7 +20,14 @@ from flask import (
 )
 from PIL import Image
 
-from . import core
+from . import border, core
+from .border import (
+    LABEL_DIFF,
+    LABEL_OK,
+    LABEL_OUTSIDE,
+    LABEL_REVIEW,
+    BorderValidationError,
+)
 from .core import (
     CalibrationConflictError,
     MAX_IMAGES,
@@ -80,8 +87,49 @@ class Job:
         # Boxes behind the current offsets / composite, for incremental recompute.
         self.committed_boxes: list = []
         self.message = ""
+        # Border ornament cross-check state (None until a strip is configured).
+        self.border_rect = None
+        self.border_unit_width: int | None = None
+        self.border_tolerance: int | None = None
+        self.border_excluded: list = []
+        self.strip = None
+        self.border_labels: np.ndarray | None = None
+        self.border_medians: np.ndarray | None = None
+        self.border_counts: np.ndarray | None = None
+        self.border_stats: dict | None = None
+        self.border_message = ""
+        # Optional suggested strip shipped with the sample set (not applied).
+        self.border_draft: dict | None = None
 
     # ---------- persistence ----------
+    def reset_border(self) -> None:
+        """Drop all border state (new photos invalidate the old overlay)."""
+        self.border_rect = None
+        self.border_unit_width = None
+        self.border_tolerance = None
+        self.border_excluded = []
+        self.strip = None
+        self.border_labels = None
+        self.border_medians = None
+        self.border_counts = None
+        self.border_stats = None
+        self.border_message = ""
+        self.border_draft = None
+
+    def border_public(self) -> dict | None:
+        if self.strip is None:
+            return None
+        return {
+            "rect": self.border_rect,
+            "unit_width": self.border_unit_width,
+            "tolerance": self.border_tolerance,
+            "excluded": list(self.border_excluded),
+            "n_units": self.strip.n_units,
+            "cells": [list(c) for c in self.strip.cells],
+            "stats": self.border_stats,
+            "message": self.border_message,
+        }
+
     def to_state(self) -> dict:
         return {
             "id": self.id,
@@ -99,6 +147,8 @@ class Job:
             ],
             "has_composite": self.composite_arr is not None,
             "message": self.message,
+            "border": self.border_public(),
+            "border_draft": self.border_draft,
         }
 
 
@@ -136,6 +186,54 @@ def _box_from_payload(raw, w: int, h: int):
     return core.normalize_box(raw, w, h)
 
 
+def _refresh_border_after_composite(job: "Job", base_before, missing_before, mode: str) -> None:
+    """Re-judge border units against the freshly committed base map.
+
+    On an incremental composite only the relative positions whose gray level
+    or 待补拍 status changed are re-judged; a full composite still diffs the
+    two arrays so unchanged positions keep their previous verdict.
+    """
+    if job.strip is None or job.composite_arr is None:
+        return
+    if base_before is None or missing_before is None or job.border_labels is None:
+        labels, medians, counts = border.cross_check(
+            job.composite_arr,
+            job.missing,
+            job.strip,
+            job.border_tolerance,
+            job.border_excluded,
+        )
+        job.border_labels, job.border_medians, job.border_counts = labels, medians, counts
+        n_pos = job.strip.height * job.strip.unit_width
+    else:
+        (
+            job.border_labels,
+            job.border_medians,
+            job.border_counts,
+            _rel,
+            n_pos,
+            _stats,
+        ) = border.incremental_cross_check(
+            base_before,
+            missing_before,
+            job.composite_arr,
+            job.missing,
+            job.strip,
+            job.border_tolerance,
+            job.border_excluded,
+            job.border_labels,
+            job.border_medians,
+            job.border_counts,
+        )
+    job.border_stats = border.count_labels(job.border_labels, job.strip)
+    t = job.border_stats["total"]
+    job.border_message = (
+        f"边饰核对已随底图{('增量' if mode == 'incremental' else '全量')}刷新："
+        f"重判 {n_pos} 个相对位置，"
+        f"差异 {t['diff']} 像素，待核对 {t['review']} 像素，一致 {t['ok']} 像素"
+    )
+
+
 def _recompute(job: Job, *, boxes_before: list | None) -> dict:
     """Run calibration + composite for the job's current annotation.
 
@@ -146,6 +244,10 @@ def _recompute(job: Job, *, boxes_before: list | None) -> dict:
     """
     n = len(job.images)
     h, w = job.h, job.w
+    # Snapshot the committed base map so the border check can later refresh
+    # only relative positions whose gray / 待补拍 status actually changed.
+    base_before = None if job.composite_arr is None else job.composite_arr.copy()
+    missing_before = None if job.missing is None else job.missing.copy()
     # Normalize into local copies first; job.boxes / job.calib are only
     # mutated after the calibration solver confirms there is no conflict.
     boxes = [core.normalize_box(b, w, h) for b in job.boxes]
@@ -188,6 +290,9 @@ def _recompute(job: Job, *, boxes_before: list | None) -> dict:
     job.enabled = result.enabled
     job.edges = result.edges
     job.committed_boxes = [b for b in boxes]
+    # Base map committed successfully: refresh the border overlay. On a
+    # rejected composite this line is never reached, so the old overlay stays.
+    _refresh_border_after_composite(job, base_before, missing_before, mode)
     n_reachable = sum(result.enabled)
     n_disabled = n - n_reachable
     job.message = (
@@ -246,6 +351,7 @@ def upload_images(job_id):
         job.composite_arr = None
         job.missing = None
         job.counts = None
+        job.reset_border()  # new photos: withdraw every previous overlay
         job.message = "图片已上传，请先圈定共用校准区"
         for old in job.img_dir.glob("*.png"):
             old.unlink()
@@ -285,6 +391,9 @@ def load_samples(job_id):
         job.composite_arr = None
         job.missing = None
         job.counts = None
+        job.reset_border()
+        # Suggested border strip for the demo (applied by the browser).
+        job.border_draft = meta.get("border")
         job.message = "已载入示例照片，可直接点“应用标注并合成”或自行调整框"
         for old in job.img_dir.glob("*.png"):
             old.unlink()
@@ -426,8 +535,101 @@ def get_composite_overlay(job_id):
     return send_file(buf, mimetype="image/png")
 
 
+@app.route("/api/jobs/<job_id>/border", methods=["POST"])
+def configure_border(job_id):
+    """Configure (or reconfigure) the border strip and run a full check."""
+    job = store.get(job_id)
+    payload = request.get_json(force=True, silent=True) or {}
+    with job.lock:
+        if not job.images:
+            raise BorderValidationError("请先上传图片")
+        if job.composite_arr is None:
+            raise BorderValidationError("请先应用标注并合成底图，再框选边饰")
+        h, w = job.h, job.w
+        strip = border.build_strip(payload.get("rect"), payload.get("unit_width"), h, w)
+        tol = border.validate_tolerance(payload.get("tolerance"))
+        excluded = border.normalize_excluded(payload.get("excluded"), strip.n_units)
+
+        job.strip = strip
+        job.border_rect = list(strip.rect)
+        job.border_unit_width = strip.unit_width
+        job.border_tolerance = tol
+        job.border_excluded = excluded
+        labels, medians, counts = border.cross_check(
+            job.composite_arr, job.missing, strip, tol, excluded
+        )
+        job.border_labels, job.border_medians, job.border_counts = labels, medians, counts
+        job.border_stats = border.count_labels(labels, strip)
+        t = job.border_stats["total"]
+        job.border_message = (
+            f"边饰核对完成：{strip.n_units} 个等宽单元（单元宽 {strip.unit_width}px），"
+            f"参照单元 {strip.n_units - len(excluded)} 个，容差 ±{tol} 灰度；"
+            f"差异 {t['diff']} 像素，待核对 {t['review']} 像素，一致 {t['ok']} 像素"
+        )
+    return jsonify({"ok": True, "state": _public_state(job)})
+
+
+@app.route("/api/jobs/<job_id>/border", methods=["DELETE"])
+def clear_border(job_id):
+    """Withdraw the border overlay entirely."""
+    job = store.get(job_id)
+    with job.lock:
+        job.reset_border()
+    return jsonify({"ok": True, "state": _public_state(job)})
+
+
+@app.route("/api/jobs/<job_id>/border-overlay.png")
+def get_border_overlay(job_id):
+    """Base map tinted with border verdicts (RGB preview).
+
+    待核对 pixels are amber, 差异 pixels red; unit boundaries are drawn in
+    blue and units outside the reference list get a hatched violet tint.
+    """
+    job = store.get(job_id)
+    with job.lock:
+        if job.composite_arr is None:
+            abort(404, description="尚未合成底图")
+        if job.strip is None or job.border_labels is None:
+            abort(404, description="尚未配置边饰核对")
+        base = job.composite_arr
+        rgb = np.stack([base, base, base], axis=-1).astype(np.uint8).copy()
+        labels = job.border_labels
+        rgb[labels == LABEL_REVIEW] = [230, 160, 30]
+        rgb[labels == LABEL_DIFF] = [215, 35, 35]
+        excluded = set(job.border_excluded)
+        for i, (cx0, cy0, cx1, cy1) in enumerate(job.strip.cells):
+            # 1px blue unit boundaries (top/bottom + internal vertical edges).
+            rgb[cy0, cx0:cx1] = [31, 111, 235]
+            rgb[cy1 - 1, cx0:cx1] = [31, 111, 235]
+            rgb[cy0:cy1, cx0] = [31, 111, 235]
+            if i == job.strip.n_units - 1:
+                rgb[cy0:cy1, cx1 - 1] = [31, 111, 235]
+            if i in excluded:
+                # Violet frame + corner marks identify units moved out of the
+                # reference list; the verdict colors inside stay readable.
+                violet = np.array([122, 63, 200], dtype=np.uint8)
+                rgb[cy0:cy1, cx0] = violet
+                rgb[cy0:cy1, cx1 - 1] = violet
+                rgb[cy0, cx0:cx1] = violet
+                rgb[cy1 - 1, cx0:cx1] = violet
+                k = max(2, (cx1 - cx0) // 8)
+                rgb[cy0:cy0 + k, cx0:cx0 + k] = violet
+                rgb[cy0:cy0 + k, cx1 - k:cx1] = violet
+                rgb[cy1 - k:cy1, cx0:cx0 + k] = violet
+                rgb[cy1 - k:cy1, cx1 - k:cx1] = violet
+        buf = io.BytesIO()
+        Image.fromarray(rgb, mode="RGB").save(buf, format="PNG")
+        buf.seek(0)
+    return send_file(buf, mimetype="image/png")
+
+
 @app.errorhandler(ValidationError)
 def _on_validation(exc):
+    return jsonify({"ok": False, "error": str(exc)}), 400
+
+
+@app.errorhandler(BorderValidationError)
+def _on_border_validation(exc):
     return jsonify({"ok": False, "error": str(exc)}), 400
 
 

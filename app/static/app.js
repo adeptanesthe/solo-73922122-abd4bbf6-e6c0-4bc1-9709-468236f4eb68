@@ -18,6 +18,9 @@ const state = {
   totalPixels: 0,
   message: "",
   imageUrls: [],
+  border: null,         // committed border configuration from the server
+  borderDraftRect: null, // locally drawn strip, not yet applied
+  borderExcluded: [],
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -60,6 +63,11 @@ function applyServerState(s) {
   state.missingPixels = s.missing_pixels || 0;
   state.totalPixels = s.total_pixels || 0;
   state.message = s.message || "";
+  state.border = s.border || null;
+  if (state.border) {
+    state.borderDraftRect = state.border.rect ? [...state.border.rect] : null;
+    state.borderExcluded = (state.border.excluded || []).slice();
+  }
   if (state.current >= state.n) state.current = 0;
   // Images are immutable within a job; build their URLs once and keep the
   // canvas image cache valid across repeated state syncs.
@@ -241,6 +249,7 @@ function renderAll() {
   renderOffsetTable();
   renderStatus();
   renderComposite();
+  renderBorder();
   redraw();
 }
 
@@ -258,6 +267,8 @@ async function createJobAndUpload(files) {
     files.forEach((f) => fd.append("images", f));
     const s = await api(`/api/jobs/${state.jobId}/images`, { method: "POST", body: fd });
     applyServerState(s);
+    state.borderDraftRect = null;
+    state.borderExcluded = [];
     $("#workspace").hidden = false;
     renderAll();
     toast("上传成功，请圈定校准区");
@@ -276,6 +287,7 @@ $("#load-samples").addEventListener("click", async () => {
     state.jobId = job.job_id;
     const s = await api(`/api/jobs/${state.jobId}/samples`, { method: "POST" });
     applyServerState(s);
+    prefillSampleBorderDraft(s.border_draft);
     $("#workspace").hidden = false;
     renderAll();
     toast("已载入 5 张示例照片及预置标注");
@@ -318,10 +330,11 @@ $("#apply").addEventListener("click", async () => {
     toast("标注已应用");
   } catch (e) {
     if (e.status === 409 && e.payload && e.payload.state) {
-      // Contradiction: server kept the previous good annotation/base map.
+      // Contradiction: server kept the previous good annotation/base map and
+      // also the previous border overlay.
       applyServerState(e.payload.state);
       renderAll();
-      toast("约束冲突：已保留上次标注与底图，请调整后重试", 6000);
+      toast("约束冲突：已保留上次标注、底图与边饰叠图，请调整后重试", 6000);
     } else {
       toast(e.message);
     }
@@ -337,3 +350,228 @@ $("#download-png").addEventListener("click", () => {
   a.download = "base_map.png";
   a.click();
 });
+
+// ---- border ornament cross-check ------------------------------------------
+const borderCanvas = $("#border-canvas");
+const bctx = borderCanvas.getContext("2d");
+let borderImg = null;
+let borderDrag = null; // {start:{x,y}, rect:[...]}
+
+async function loadBorderImage() {
+  if (!state.hasComposite || !state.jobId) {
+    borderImg = null;
+    return;
+  }
+  const showOverlay = $("#border-overlay-toggle").checked && state.border;
+  const url = showOverlay
+    ? `/api/jobs/${state.jobId}/border-overlay.png?t=${Date.now()}`
+    : `/api/jobs/${state.jobId}/composite.png?t=${Date.now()}`;
+  await new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => { borderImg = img; resolve(); };
+    img.onerror = () => { borderImg = null; resolve(); };
+    img.src = url;
+  });
+}
+
+function borderEventCoord(ev) {
+  const r = borderCanvas.getBoundingClientRect();
+  const x = Math.round((ev.clientX - r.left) * (borderCanvas.width / r.width));
+  const y = Math.round((ev.clientY - r.top) * (borderCanvas.height / r.height));
+  return {
+    x: Math.max(0, Math.min(state.width - 1, x)),
+    y: Math.max(0, Math.min(state.height - 1, y)),
+  };
+}
+
+function drawBorderStrip(rect, color, label) {
+  if (!rect) return;
+  const [x0, y0, x1, y1] = rect;
+  bctx.save();
+  bctx.lineWidth = Math.max(1, Math.round(state.width / 256));
+  bctx.strokeStyle = color;
+  bctx.fillStyle = color + "22";
+  bctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+  bctx.strokeRect(x0 + 0.5, y0 + 0.5, x1 - x0 - 1, y1 - y0 - 1);
+  bctx.font = `${Math.max(10, Math.round(state.width / 22))}px sans-serif`;
+  bctx.fillStyle = color;
+  bctx.fillText(label, x0 + 4, Math.max(11, y0 - 4));
+  bctx.restore();
+}
+
+async function redrawBorder() {
+  if (!state.hasComposite) return;
+  if (!borderImg || !borderImg.complete) await loadBorderImage();
+  if (!borderImg) return;
+  borderCanvas.width = state.width;
+  borderCanvas.height = state.height;
+  bctx.imageSmoothingEnabled = false;
+  bctx.clearRect(0, 0, borderCanvas.width, borderCanvas.height);
+  bctx.drawImage(borderImg, 0, 0);
+  // Local draft takes precedence visually; otherwise show the committed strip.
+  const rect = state.borderDraftRect || (state.border ? state.border.rect : null);
+  if (rect) drawBorderStrip(rect, "#8a5a2b", "边饰");
+  if (borderDrag && borderDrag.rect) drawBorderStrip(borderDrag.rect, "#1f6feb", "新边饰");
+}
+
+function renderBorderChips() {
+  const wrap = $("#border-unit-chips");
+  wrap.innerHTML = "";
+  if (!state.border) return;
+  const n = state.border.n_units;
+  for (let i = 0; i < n; i++) {
+    const excluded = state.borderExcluded.includes(i);
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "unit-chip" + (excluded ? " excluded" : "");
+    const c = state.border.stats.per_unit[i];
+    chip.innerHTML = `单元 ${i + 1}` +
+      `<span class="mini">${excluded ? "已移出参照" : "参照中"} · 差异${c.diff} · 待核${c.review}</span>`;
+    chip.title = excluded
+      ? `单元 ${i + 1} 已移出参照名单（其纹样仍会被核对），点击恢复`
+      : `点击把单元 ${i + 1} 移出参照名单（移出后仍核对它的纹样）`;
+    chip.addEventListener("click", () => toggleExcludeUnit(i));
+    wrap.appendChild(chip);
+  }
+}
+
+function renderBorderTable() {
+  const tb = $("#border-table tbody");
+  tb.innerHTML = "";
+  if (!state.border) return;
+  state.border.stats.per_unit.forEach((c, i) => {
+    const tr = document.createElement("tr");
+    const excluded = state.borderExcluded.includes(i);
+    tr.innerHTML =
+      `<td>单元 ${i + 1}</td>` +
+      `<td>${excluded ? "否（移出）" : "是"}</td>` +
+      `<td>${c.ok}</td>` +
+      `<td class="diff">${c.diff}</td>` +
+      `<td class="review">${c.review}</td>`;
+    tb.appendChild(tr);
+  });
+}
+
+async function renderBorder() {
+  const applyBtn = $("#border-apply");
+  const clearBtn = $("#border-clear");
+  applyBtn.disabled = !state.hasComposite;
+  clearBtn.disabled = !state.border;
+  if (state.border) {
+    $("#border-unit-width").value = state.border.unit_width;
+    $("#border-tolerance").value = state.border.tolerance;
+    $("#border-msg").textContent = state.border.message || "";
+  } else {
+    $("#border-msg").textContent = state.hasComposite
+      ? "在底图上横向拖动框选边饰，然后应用"
+      : "合成底图后即可框选边饰";
+  }
+  renderBorderChips();
+  renderBorderTable();
+  await redrawBorder();
+}
+
+async function applyBorder() {
+  if (!state.jobId || !state.hasComposite) {
+    toast("请先应用标注并合成底图");
+    return;
+  }
+  if (!state.borderDraftRect) {
+    toast("请先在底图上框选一条横向边饰");
+    return;
+  }
+  const body = {
+    rect: state.borderDraftRect,
+    unit_width: Number($("#border-unit-width").value),
+    tolerance: Number($("#border-tolerance").value),
+    excluded: state.borderExcluded,
+  };
+  try {
+    const s = await api(`/api/jobs/${state.jobId}/border`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    applyServerState(s.state);
+    renderAll();
+    toast("边饰核对已应用");
+  } catch (e) { toast(e.message); }
+}
+
+async function toggleExcludeUnit(i) {
+  if (!state.border) return;
+  const idx = state.borderExcluded.indexOf(i);
+  const next = state.borderExcluded.slice();
+  if (idx >= 0) next.splice(idx, 1);
+  else next.push(i);
+  next.sort((a, b) => a - b);
+  // Re-judge with the new reference list; strip geometry is unchanged.
+  try {
+    const s = await api(`/api/jobs/${state.jobId}/border`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        rect: state.border.rect,
+        unit_width: state.border.unit_width,
+        tolerance: state.border.tolerance,
+        excluded: next,
+      }),
+    });
+    applyServerState(s.state);
+    renderAll();
+    toast(idx >= 0 ? `单元 ${i + 1} 已恢复为参照` : `单元 ${i + 1} 已移出参照名单（仍核对其纹样）`);
+  } catch (e) { toast(e.message); }
+}
+
+$("#border-apply").addEventListener("click", applyBorder);
+
+$("#border-clear").addEventListener("click", async () => {
+  if (!state.jobId) return;
+  try {
+    const s = await api(`/api/jobs/${state.jobId}/border`, { method: "DELETE" });
+    state.borderDraftRect = null;
+    state.borderExcluded = [];
+    applyServerState(s.state);
+    renderAll();
+    toast("已撤下边饰叠图");
+  } catch (e) { toast(e.message); }
+});
+
+$("#border-overlay-toggle").addEventListener("change", redrawBorder);
+
+borderCanvas.addEventListener("pointerdown", (ev) => {
+  if (!state.hasComposite) return;
+  borderCanvas.setPointerCapture(ev.pointerId);
+  const p = borderEventCoord(ev);
+  borderDrag = { start: p, rect: [p.x, p.y, p.x, p.y] };
+});
+
+borderCanvas.addEventListener("pointermove", (ev) => {
+  if (!borderDrag) return;
+  const p = borderEventCoord(ev);
+  borderDrag.rect = [borderDrag.start.x, borderDrag.start.y, p.x, p.y];
+  redrawBorder();
+});
+
+borderCanvas.addEventListener("pointerup", (ev) => {
+  if (!borderDrag) return;
+  const p = borderEventCoord(ev);
+  const [sx, sy] = [borderDrag.start.x, borderDrag.start.y];
+  const rect = [Math.min(sx, p.x), Math.min(sy, p.y), Math.max(sx, p.x), Math.max(sy, p.y)];
+  borderDrag = null;
+  if (rect[2] - rect[0] < 2 || rect[3] - rect[1] < 2) {
+    redrawBorder();
+    return;
+  }
+  state.borderDraftRect = rect;
+  redrawBorder();
+});
+
+// Prefill the suggested strip of the bundled sample set.
+function prefillSampleBorderDraft(draft) {
+  if (!draft) return;
+  state.borderDraftRect = [...draft.rect];
+  state.borderExcluded = [];
+  $("#border-unit-width").value = draft.unit_width;
+  $("#border-tolerance").value = draft.tolerance;
+}

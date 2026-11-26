@@ -127,3 +127,26 @@ th { color: var(--muted); font-weight: 600; }
   z-index: 50;
   max-width: 80vw;
 }
+
+#border-canvas { display: block; cursor: crosshair; image-rendering: pixelated; max-width: 100%; }
+.unit-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 6px; }
+.unit-chip {
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: #faf8f4;
+  font-size: 13px;
+  cursor: pointer;
+}
+.unit-chip.excluded { background: #efe6f6; border-color: #b08cd6; color: #6a3fa0; }
+.unit-chip .mini { color: var(--muted); margin-left: 4px; }
+#border-table { font-size: 12px; }
+#border-table td.review { color: var(--warn); font-weight: 600; }
+#border-table td.diff { color: var(--err); font-weight: 600; }
+#border-msg { margin-top: 8px; white-space: pre-wrap; }
+input[type="number"] {
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-size: 13px;
+}

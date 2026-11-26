@@ -73,6 +73,34 @@
           <button class="btn" id="download-png" type="button" disabled>下载底图 PNG</button>
         </div>
       </div>
+
+      <div class="panel" id="border-panel">
+        <h2>边饰等宽单元核对</h2>
+        <div class="hint">在下方底图上拖动框选一条横向边饰，填写单元宽度与灰度容差，
+          选区会被恰好分成 3–8 个等宽单元。点单元标签可把它移出参照名单（移出后仍核对其纹样）。</div>
+        <div class="row">
+          <label>单元宽度(px)
+            <input type="number" id="border-unit-width" min="1" step="1" value="32" style="width:84px" />
+          </label>
+          <label>灰度容差
+            <input type="number" id="border-tolerance" min="0" max="255" step="1" value="8" style="width:72px" />
+          </label>
+        </div>
+        <div class="row">
+          <label class="chk"><input type="checkbox" id="border-overlay-toggle" checked /> 显示核对叠图</label>
+          <button class="btn primary" id="border-apply" type="button" disabled>框选后应用边饰核对</button>
+          <button class="btn" id="border-clear" type="button" disabled>撤下边饰叠图</button>
+        </div>
+        <div class="canvas-wrap small">
+          <canvas id="border-canvas"></canvas>
+        </div>
+        <div id="border-unit-chips" class="unit-chips"></div>
+        <table id="border-table">
+          <thead><tr><th>单元</th><th>参照</th><th>一致</th><th>差异</th><th>待核对</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <div id="border-msg" class="hint">合成底图后即可框选边饰</div>
+      </div>
     </aside>
   </div>
 </main>
